@@ -17,6 +17,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.util.Log
+import android.content.Context
 import java.util.Locale
 
 /**
@@ -35,11 +37,19 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     private var listening = false
     private var lastTriggerAt = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private var ttsReady=false; private var pendingSpeak=false; private var errorStreak=0
+    private fun status(state:String, heard:String="") {
+        getSharedPreferences("negm", Context.MODE_PRIVATE).edit()
+          .putString("state",state).putString("heard",heard)
+          .putLong("at",System.currentTimeMillis()).apply()
+        Log.i("NEGM", "$state heard=$heard")
+        updateNotification(if(heard.isBlank()) state else "$state: $heard")
+    }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        startForeground(NOTIF_ID, buildNotification("بيسمع… قول «يا نجم»"))
+        startForeground(NOTIF_ID, buildNotification("بيسمع… قول «يا نجم»")); status("بيسمع… قول يا نجم")
         tts = TextToSpeech(this, this)
         startListening()
     }
@@ -69,10 +79,15 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
+            putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("ar-EG","ar"))
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         }
         listening = true
-        try { recognizer?.startListening(intent) } catch (_: Exception) { scheduleRestart(1200) }
+        try { recognizer?.cancel(); recognizer?.startListening(intent) }
+        catch (e: Exception) { status("خطأ بدء الاستماع", e.message ?: ""); scheduleRestart(1500) }
     }
 
     private fun scheduleRestart(delayMs: Long) {
@@ -81,23 +96,26 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     }
 
     private fun checkWakeWord(texts: List<String>?) {
-        val joined = texts?.joinToString(" ")?.lowercase(Locale.ROOT) ?: return
-        val normalized = joined.replace("ً", "").replace("ٌ", "").replace("ٍ", "")
-            .replace("َ", "").replace("ُ", "").replace("ِ", "").replace("ّ", "").replace("ْ", "")
-        val hit = listOf("يا نجم", "يانجم", "نجم", "negm", "يا تيدي", "تيدي").any { normalized.contains(it) }
+        val raw = texts?.firstOrNull()?.trim().orEmpty()
+        if (raw.isNotBlank()) status("سمعت", raw)
+        var n = texts?.joinToString(" ")?.lowercase(Locale.ROOT).orEmpty()
+        n = n.replace(Regex("[ًٌٍَُِّْٰ]"), "")
+            .replace('أ','ا').replace('إ','ا').replace('آ','ا').replace('ة','ه')
+            .replace('ى','ي').replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val compact = n.replace(" ", "")
+        val variants = listOf("يا نجم","يانجم","نجم","يا نجمه","نجمه","يا نجمة","انجم","ناجم","يا ناجم","negm","najm","يا تيدي","تيدي","يا تدي","تدي","teddy")
+        val hit = variants.any { n.contains(it) || compact.contains(it.replace(" ","")) }
         val now = System.currentTimeMillis()
-        if (hit && now - lastTriggerAt > 4000) {
-            lastTriggerAt = now
-            onWakeWord()
-        }
+        if (hit && now - lastTriggerAt > 4000) { lastTriggerAt = now; onWakeWord() }
     }
 
     private fun onWakeWord() {
         val vibrator = getSystemService(Vibrator::class.java)
         if (Build.VERSION.SDK_INT >= 26)
             vibrator?.vibrate(VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE))
-        tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake")
-        updateNotification("سمعتك يا باشمهندس ✦")
+        if (ttsReady) tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake") else pendingSpeak=true
+        status("سمعتك يا باشمهندس ✦")
         handler.postDelayed({ updateNotification("بيسمع… قول «يا نجم»") }, 5000)
         // Next step: after the wake reply, capture the following command and
         // send it to the assistant backend / Gemini, then speak the answer.
@@ -109,16 +127,23 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         checkWakeWord(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
         scheduleRestart(350)
     }
-    override fun onError(error: Int) { scheduleRestart(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 700) }
-    override fun onReadyForSpeech(params: Bundle?) {}
-    override fun onBeginningOfSpeech() {}
+    override fun onError(error: Int) {
+        errorStreak++
+        val name = when(error){1->"شبكة";2->"شبكة";3->"صوت";4->"سيرفر";5->"عميل";6->"مفيش كلام";7->"مش فاهم";8->"مشغول";9->"صلاحية"; else->"خطأ $error"}
+        status("بيعيد الاستماع ($name)")
+        if (error==8 || error==5) { recognizer?.destroy(); recognizer=null }
+        scheduleRestart(minOf(4000L, 600L*errorStreak))
+    }
+    override fun onReadyForSpeech(params: Bundle?) { errorStreak=0; status("بيسمع… قول يا نجم") }
+    override fun onBeginningOfSpeech() { status("بيسمع كلامك…") }
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) tts?.language = Locale("ar", "EG")
+        if (status == TextToSpeech.SUCCESS) { tts?.language = Locale("ar", "EG"); ttsReady=true
+            if (pendingSpeak) { pendingSpeak=false; tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake") } }
     }
 
     private fun createChannel() {

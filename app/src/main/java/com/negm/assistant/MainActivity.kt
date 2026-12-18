@@ -16,6 +16,10 @@ import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
+    private lateinit var statusView: TextView
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val ticker = object : Runnable { override fun run(){ refreshStatus(); uiHandler.postDelayed(this,1000) } }
+    private fun refreshStatus(){ if(!::statusView.isInitialized) return; val p=getSharedPreferences("negm", MODE_PRIVATE); statusView.text="الحالة: "+(p.getString("state","مش شغال")?:"")+"\nآخر كلام سمعه: "+(p.getString("heard","—")?:"—") }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply {
@@ -46,7 +50,9 @@ class MainActivity : Activity() {
                     Uri.parse("package:$packageName")))
             }
         })
-        setContentView(root)
+        statusView = TextView(this).apply { textSize=16f; gravity=Gravity.CENTER; setTextColor(Color.rgb(212,175,55)); setPadding(0,32,0,0) }
+        root.addView(statusView)
+        setContentView(root); uiHandler.post(ticker)
     }
 
     private fun requestPermissionsAndStart() {
@@ -69,3 +75,4 @@ class MainActivity : Activity() {
         Toast.makeText(this, "NEGM بيسمع… قول يا نجم", Toast.LENGTH_SHORT).show()
     }
 }
+
