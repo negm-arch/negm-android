@@ -13,7 +13,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
@@ -175,6 +174,13 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     Uri.parse("package:$packageName")))
             }
         })
+        p.addView(spacer(10))
+        p.addView(goldBtn("إعدادات الإدخال الصوتي (تفعيل Google والعربي)", false).apply {
+            setOnClickListener {
+                try { startActivity(Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+                catch (e: Exception) { Toast.makeText(this@MainActivity, "افتح الإعدادات > الإدارة العامة > الإدخال الصوتي وفعّل Google", Toast.LENGTH_LONG).show() }
+            }
+        })
         content.removeAllViews(); content.addView(scroll(p)); refreshStatus()
     }
 
@@ -290,22 +296,53 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "negm")
     }
 
+    private var callCandidates: List<SpeechSupport.Candidate> = emptyList()
+    private var callCandidateIndex = 0
+
     private fun startListening() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 9); return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            callStatus?.text = "التعرف على الصوت مش متاح على الجهاز ده."; return
+            callStatus?.text = "التعرف على الصوت مش متاح. فعّل Google Voice Typing من إعدادات الإدخال الصوتي."; return
+        }
+        if (callCandidates.isEmpty()) {
+            callCandidates = SpeechSupport.candidates(this); callCandidateIndex = 0
+        }
+        listenWithCandidate()
+    }
+
+    private fun listenWithCandidate() {
+        val candidate = callCandidates.getOrNull(callCandidateIndex)
+        if (candidate == null) {
+            callStatus?.text = "المايك مش قابل العربي على الجهاز ده. افتح إعدادات الإدخال الصوتي، فعّل Google ونزّل اللغة العربية، وبعدين حاول تاني."
+            callCandidates = emptyList(); callCandidateIndex = 0
+            return
         }
         recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = SpeechSupport.createRecognizer(this, candidate)
         recognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { callStatus?.text = "سامعك… اتكلم 🎙" }
+            override fun onReadyForSpeech(params: Bundle?) {
+                SpeechSupport.saveWorking(this@MainActivity, candidate)
+                callStatus?.text = "سامعك… اتكلم 🎙"
+            }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() { callStatus?.text = "بفكر…" }
-            override fun onError(error: Int) { callStatus?.text = "ما سمعتكش كويس، دوس وحاول تاني." }
+            override fun onError(error: Int) {
+                // 12/13 = language not supported/unavailable (Samsung default
+                // engine rejects ar-EG): move to the next engine/language
+                // instead of retrying the same rejected combination.
+                if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
+                    callCandidateIndex++
+                    callStatus?.text = "بيجرّب محرك صوت تاني…"
+                    uiHandler.postDelayed({ listenWithCandidate() }, 800)
+                } else {
+                    callStatus?.text = "ما سمعتكش كويس (خطأ $error)، دوس وحاول تاني."
+                }
+            }
             override fun onResults(results: Bundle?) {
                 val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull() ?: ""
@@ -321,12 +358,13 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        callStatus?.text = "بيجهّز المايك…"
+        try {
+            recognizer?.startListening(SpeechSupport.recognizerIntent(this, candidate))
+        } catch (e: Exception) {
+            callCandidateIndex++
+            uiHandler.postDelayed({ listenWithCandidate() }, 800)
         }
-        recognizer?.startListening(intent)
     }
 
     // ---------- Works / CV ----------

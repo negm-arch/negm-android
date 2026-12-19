@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -14,22 +15,28 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.util.Log
-import android.content.Context
 import java.util.Locale
+import java.util.concurrent.Executor
 
 /**
- * Prototype wake-word service.
+ * Wake-word service ("يا نجم").
  *
- * Uses Android SpeechRecognizer in a restart loop (Arabic, partial results).
- * This is NOT a low-power offline wake-word engine: it can beep, needs the
- * Google speech service, may need internet, and Android/OEM battery savers
- * can stop it. A production version should swap this loop for an offline
- * engine such as Vosk (Arabic model) or Picovoice Porcupine (custom keyword,
- * needs an account/access key) feeding AudioRecord frames to the detector.
+ * Error 12 fix: 12 = ERROR_LANGUAGE_NOT_SUPPORTED. Samsung's default
+ * recognition service rejects ar-EG, so we (a) prefer Google's engine
+ * explicitly, (b) probe supported languages via checkRecognitionSupport
+ * on Android 13+, (c) fall back ar-EG -> ar -> default locale and
+ * online -> offline on error 12/13 instead of retrying the same combo,
+ * and (d) stop the restart loop (retry after 60 s) once every combo has
+ * been rejected, instead of beeping forever.
+ *
+ * Still not a low-power offline wake-word engine: Google's recognizer can
+ * beep on restart and may need internet unless the Arabic on-device model
+ * is installed.
  */
 class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
     private var recognizer: SpeechRecognizer? = null
@@ -39,68 +46,182 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     private var restartPending = false
     private var lastTriggerAt = 0L
     private val handler = Handler(Looper.getMainLooper())
-    private var ttsReady=false; private var pendingSpeak=false; private var errorStreak=0
-    private fun status(state:String, heard:String="") {
+    private var ttsReady = false
+    private var pendingSpeak = false
+    private var errorStreak = 0
+
+    private var candidates: List<SpeechSupport.Candidate> = emptyList()
+    private var candidateIndex = 0
+    private var generation = 0          // invalidates stale watchdog timers
+    private var provenCandidate = false // current combo reached onReadyForSpeech
+
+    private val candidate: SpeechSupport.Candidate?
+        get() = candidates.getOrNull(candidateIndex)
+
+    private fun status(state: String, heard: String = "") {
         getSharedPreferences("negm", Context.MODE_PRIVATE).edit()
-          .putString("state",state).putString("heard",heard)
-          .putLong("at",System.currentTimeMillis()).apply()
-        Log.i("NEGM", "$state heard=$heard")
-        updateNotification(if(heard.isBlank()) state else "$state: $heard")
+            .putString("state", state).putString("heard", heard)
+            .putLong("at", System.currentTimeMillis()).apply()
+        Log.i(TAG, "$state heard=$heard combo=${candidate?.label}")
+        updateNotification(if (heard.isBlank()) state else "$state: $heard")
     }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
         running = true
-        startForeground(NOTIF_ID, buildNotification("بيسمع… قول «يا نجم»")); status("بيسمع… قول يا نجم")
+        startForeground(NOTIF_ID, buildNotification("بيجهّز المايك…"))
+        status("بيجهّز المايك…")
         tts = TextToSpeech(this, this)
-        startListening()
+        candidates = SpeechSupport.candidates(this)
+        candidateIndex = 0
+        probeSupportThenStart()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        running = false; listening = false; handler.removeCallbacksAndMessages(null)
+        running = false; listening = false; generation++
+        handler.removeCallbacksAndMessages(null)
         recognizer?.destroy(); recognizer = null
         tts?.shutdown(); tts = null
         super.onDestroy()
     }
 
+    /**
+     * Android 13+: ask the Google engine which languages it really supports
+     * (installed on-device vs online) and put a supported Arabic combo first.
+     * Any failure/timeout just falls through to candidate iteration.
+     */
+    private fun probeSupportThenStart() {
+        val google = candidates.firstOrNull { it.component?.packageName?.startsWith("com.google.") == true }
+        if (Build.VERSION.SDK_INT < 33 || google == null) {
+            startListening(); return
+        }
+        var finished = false
+        fun finish() {
+            if (finished) return
+            finished = true
+            if (running) handler.postDelayed({ if (running) startListening() }, 600)
+        }
+        handler.postDelayed({ finish() }, 4000)
+        try {
+            val probe = SpeechSupport.createRecognizer(this, google)
+            val intent = SpeechSupport.recognizerIntent(this, google.copy(language = "ar-EG"))
+            val mainExecutor = Executor { r -> handler.post(r) }
+            probe.checkRecognitionSupport(intent, mainExecutor, object : RecognitionSupportCallback {
+                override fun onSupportResult(support: RecognitionSupport) {
+                    val installed = support.installedOnDeviceLanguages
+                    val online = support.onlineLanguages
+                    val downloadable = support.supportedOnDeviceLanguages
+                    Log.i(TAG, "support installed=$installed online=$online downloadable=$downloadable")
+                    val installedAr = listOf("ar-EG", "ar").firstOrNull { it in installed }
+                    val onlineAr = listOf("ar-EG", "ar").firstOrNull { it in online }
+                    val best = when {
+                        installedAr != null ->
+                            SpeechSupport.Candidate(google.component, installedAr, true)
+                        onlineAr != null ->
+                            SpeechSupport.Candidate(google.component, onlineAr, false)
+                        else -> null
+                    }
+                    if (best != null) {
+                        candidates = listOf(best) + candidates.filter { it != best }
+                        candidateIndex = 0
+                    } else if (Build.VERSION.SDK_INT >= 34 &&
+                        downloadable.any { it.startsWith("ar") }
+                    ) {
+                        // Arabic model exists but is not downloaded yet.
+                        try { probe.triggerModelDownload(intent) } catch (e: Exception) {
+                            Log.w(TAG, "triggerModelDownload failed", e)
+                        }
+                        status("بينزّل موديل العربي… فعّل النت واستنى شوية")
+                    }
+                    probe.destroy()
+                    finish()
+                }
+
+                override fun onError(error: Int) {
+                    Log.w(TAG, "checkRecognitionSupport error=$error")
+                    probe.destroy()
+                    finish()
+                }
+            })
+        } catch (e: Exception) {
+            Log.w(TAG, "probe failed", e)
+            finish()
+        }
+    }
+
     private fun startListening() {
+        if (!running || listening) return
+        val current = candidate
+        if (current == null) { onAllCandidatesRejected(); return }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("خدمة التعرف على الصوت مش متاحة على الجهاز ده")
+            status("خدمة التعرف على الصوت مش متاحة — فعّل Google Voice Typing من الإعدادات")
+            scheduleRestart(60_000)
             return
         }
         if (recognizer == null) {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            recognizer = SpeechSupport.createRecognizer(this, current).apply {
                 setRecognitionListener(this@WakeWordService)
             }
         }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
-            putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("ar-EG","ar"))
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-        }
-        if (listening) return
         listening = true
-        try { recognizer?.startListening(intent)
-            handler.postDelayed({ if (running && listening) { recognizer?.destroy(); recognizer=null; scheduleRestart(800) } }, 20000)
+        provenCandidate = false
+        val gen = ++generation
+        try {
+            recognizer?.startListening(SpeechSupport.recognizerIntent(this, current))
+            // Watchdog: only for THIS session, not later restarts.
+            handler.postDelayed({
+                if (running && listening && gen == generation) {
+                    Log.w(TAG, "watchdog: no callback in 25s, recreating recognizer")
+                    listening = false
+                    recognizer?.destroy(); recognizer = null
+                    scheduleRestart(1500)
+                }
+            }, 25_000)
+        } catch (e: Exception) {
+            listening = false
+            status("خطأ بدء الاستماع", e.message ?: "")
+            advanceCandidate("start exception")
         }
-        catch (e: Exception) { status("خطأ بدء الاستماع", e.message ?: ""); scheduleRestart(1500) }
     }
 
     private fun scheduleRestart(delayMs: Long) {
         listening = false
         if (!running || restartPending) return
         restartPending = true
-        handler.postDelayed({ restartPending = false; if (running) startListening() }, delayMs)
+        handler.postDelayed({
+            restartPending = false
+            if (running) startListening()
+        }, delayMs)
+    }
+
+    /** Error 12/13: this service/language/offline combo is rejected — try the next one. */
+    private fun advanceCandidate(reason: String) {
+        listening = false
+        recognizer?.destroy(); recognizer = null
+        candidateIndex++
+        errorStreak = 0
+        val next = candidate
+        if (next == null) {
+            onAllCandidatesRejected()
+        } else {
+            Log.i(TAG, "advancing candidate ($reason) -> ${next.label}")
+            status("بيجرّب محرك تاني (${next.language})…")
+            scheduleRestart(2000)
+        }
+    }
+
+    private fun onAllCandidatesRejected() {
+        // Do not beep-loop forever: tell the user what to fix, retry in 60 s
+        // from the top (e.g. after they install/enable Arabic voice typing).
+        SpeechSupport.clearWorking(this)
+        status("المايك مش قابل العربي — افتح إعدادات الإدخال الصوتي وفعّل Google ونزّل العربي")
+        candidateIndex = 0
+        candidates = SpeechSupport.candidates(this)
+        scheduleRestart(60_000)
     }
 
     private fun checkWakeWord(texts: List<String>?) {
@@ -108,12 +229,15 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         if (raw.isNotBlank()) status("سمعت", raw)
         var n = texts?.joinToString(" ")?.lowercase(Locale.ROOT).orEmpty()
         n = n.replace(Regex("[ًٌٍَُِّْٰ]"), "")
-            .replace('أ','ا').replace('إ','ا').replace('آ','ا').replace('ة','ه')
-            .replace('ى','ي').replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+            .replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا').replace('ة', 'ه')
+            .replace('ى', 'ي').replace(Regex("[^\\p{L}\\p{N} ]"), " ")
             .replace(Regex("\\s+"), " ").trim()
         val compact = n.replace(" ", "")
-        val variants = listOf("يا نجم","يانجم","نجم","يا نجمه","نجمه","يا نجمة","انجم","ناجم","يا ناجم","negm","najm","يا تيدي","تيدي","يا تدي","تدي","teddy")
-        val hit = variants.any { n.contains(it) || compact.contains(it.replace(" ","")) }
+        val variants = listOf(
+            "يا نجم", "يانجم", "نجم", "يا نجمه", "نجمه", "انجم", "ناجم", "يا ناجم",
+            "negm", "najm", "يا تيدي", "تيدي", "يا تدي", "تدي", "teddy"
+        )
+        val hit = variants.any { n.contains(it) || compact.contains(it.replace(" ", "")) }
         val now = System.currentTimeMillis()
         if (hit && now - lastTriggerAt > 4000) { lastTriggerAt = now; onWakeWord() }
     }
@@ -122,27 +246,94 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         val vibrator = getSystemService(Vibrator::class.java)
         if (Build.VERSION.SDK_INT >= 26)
             vibrator?.vibrate(VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE))
-        if (ttsReady) tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake") else pendingSpeak=true
+        if (ttsReady) tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake")
+        else pendingSpeak = true
         status("سمعتك يا باشمهندس ✦")
         handler.postDelayed({ updateNotification("بيسمع… قول «يا نجم»") }, 5000)
-        // Next step: after the wake reply, capture the following command and
-        // send it to the assistant backend / Gemini, then speak the answer.
     }
 
     override fun onPartialResults(partialResults: Bundle?) =
         checkWakeWord(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+
     override fun onResults(results: Bundle?) {
         checkWakeWord(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-        scheduleRestart(700)
+        errorStreak = 0
+        scheduleRestart(1000)
     }
+
     override fun onError(error: Int) {
-        errorStreak++
-        val name = when(error){1->"شبكة";2->"شبكة";3->"صوت";4->"سيرفر";5->"عميل";6->"مفيش كلام";7->"مش فاهم";8->"مشغول";9->"صلاحية"; else->"خطأ $error"}
-        status("بيعيد الاستماع ($name)")
-        if (error==8 || error==5 || error==3) { recognizer?.destroy(); recognizer=null }
-        scheduleRestart(minOf(6000L, 900L*errorStreak))
+        listening = false
+        val name = when (error) {
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "مهلة شبكة"
+            SpeechRecognizer.ERROR_NETWORK -> "شبكة"
+            SpeechRecognizer.ERROR_AUDIO -> "صوت"
+            SpeechRecognizer.ERROR_SERVER -> "سيرفر"
+            SpeechRecognizer.ERROR_CLIENT -> "عميل"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "مفيش كلام"
+            SpeechRecognizer.ERROR_NO_MATCH -> "مش فاهم"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "مشغول"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "صلاحية"
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "طلبات كتير"
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "السيرفر فصل"
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "اللغة غير مدعومة 12"
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "اللغة غير متاحة 13"
+            else -> "خطأ $error"
+        }
+        Log.w(TAG, "onError=$error ($name) combo=${candidate?.label} proven=$provenCandidate")
+        when (error) {
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                // The whole point of the fix: never retry this combo.
+                if (provenCandidate) {
+                    // It worked before (model removed / went offline): one
+                    // slow retry, then fall through to other combos.
+                    provenCandidate = false
+                    status("اللغة وقفت فجأة، بيجرّب تاني…")
+                    scheduleRestart(5000)
+                } else {
+                    advanceCandidate(name)
+                }
+            }
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                status("محتاج صلاحية المايك من إعدادات التطبيق")
+                scheduleRestart(60_000)
+            }
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+            SpeechRecognizer.ERROR_NO_MATCH -> {
+                // Normal silence: restart gently, do not count as failure.
+                scheduleRestart(1500)
+            }
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+            SpeechRecognizer.ERROR_CLIENT,
+            SpeechRecognizer.ERROR_AUDIO -> {
+                recognizer?.destroy(); recognizer = null
+                scheduleRestart(3000)
+            }
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS,
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+            SpeechRecognizer.ERROR_SERVER -> {
+                errorStreak++
+                val delay = minOf(30_000L, 2000L * (1 shl minOf(errorStreak, 4)))
+                status("مشكلة شبكة/سيرفر ($name)، هيعيد بعد ${delay / 1000} ثانية")
+                scheduleRestart(delay)
+            }
+            else -> {
+                errorStreak++
+                status("بيعيد الاستماع ($name)")
+                scheduleRestart(minOf(15_000L, 2000L * errorStreak))
+            }
+        }
     }
-    override fun onReadyForSpeech(params: Bundle?) { errorStreak=0; status("بيسمع… قول يا نجم") }
+
+    override fun onReadyForSpeech(params: Bundle?) {
+        errorStreak = 0
+        provenCandidate = true
+        candidate?.let { SpeechSupport.saveWorking(this, it) }
+        status("بيسمع… قول يا نجم")
+    }
+
     override fun onBeginningOfSpeech() { status("بيسمع كلامك…") }
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
@@ -150,8 +341,17 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) { tts?.language = Locale("ar", "EG"); ttsReady=true
-            if (pendingSpeak) { pendingSpeak=false; tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake") } }
+        if (status == TextToSpeech.SUCCESS) {
+            val result = tts?.setLanguage(Locale("ar", "EG"))
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.setLanguage(Locale("ar"))
+            }
+            ttsReady = true
+            if (pendingSpeak) {
+                pendingSpeak = false
+                tts?.speak("معاك يا باشمهندس، اتفضل", TextToSpeech.QUEUE_FLUSH, null, "negm-wake")
+            }
+        }
     }
 
     private fun createChannel() {
@@ -162,10 +362,12 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     }
 
     private fun buildNotification(text: String): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
-                      else Notification.Builder(this)
+        else Notification.Builder(this)
         return builder.setContentTitle("NEGM ✦ مساعد أحمد فريد")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -176,5 +378,9 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification(text))
     }
 
-    companion object { private const val CHANNEL = "negm_wake"; private const val NOTIF_ID = 42 }
+    companion object {
+        private const val TAG = "NEGM"
+        private const val CHANNEL = "negm_wake"
+        private const val NOTIF_ID = 42
+    }
 }
