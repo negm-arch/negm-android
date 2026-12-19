@@ -1,5 +1,6 @@
 package com.negm.assistant
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -43,29 +45,64 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     private var lastTriggerAt = 0L
     private val handler = Handler(Looper.getMainLooper())
     private var ttsReady = false
-    private var pendingSpeak = false
     private var errorStreak = 0
     private var wakeReplyPending = false
+    private var lastStatusText = ""
+
+    // Language fallbacks, tried in this order only when the engine rejects
+    // the current one with error 12/13. "" = omit EXTRA_LANGUAGE and let the
+    // engine use its own configured language. Duplicates (e.g. the device
+    // language already being ar-EG) are removed so a rejected combination
+    // is never retried in the same round.
+    private val languageOptions: List<String> by lazy {
+        listOf("ar-EG", "ar", Locale.getDefault().toLanguageTag(), "").distinct()
+    }
+    private var languageIndex = 0
+    private val rejectedLanguages = mutableSetOf<String>()
+    private var languageRetryAt = 0L
+    private var restartRunnable: Runnable? = null
+
+    private fun languageLabel(language: String): String =
+        language.ifBlank { "لغة الجهاز الافتراضية" }
 
     private fun status(state: String, heard: String = "") {
+        val text = if (heard.isBlank()) state else "$state: $heard"
+        if (text == lastStatusText) return
+        lastStatusText = text
         getSharedPreferences("negm", Context.MODE_PRIVATE).edit()
             .putString("state", state).putString("heard", heard)
             .putLong("at", System.currentTimeMillis()).apply()
         Log.i("NEGM", "$state heard=$heard")
-        updateNotification(if (heard.isBlank()) state else "$state: $heard")
+        updateNotification(text)
     }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
         createChannel()
-        startForeground(NOTIF_ID, buildNotification("بيسمع… قول «يا نجم»"))
-        status("بيسمع… قول يا نجم")
+        getSharedPreferences("negm", Context.MODE_PRIVATE).edit()
+            .putBoolean("wake_running", true).apply()
+        try {
+            startForeground(NOTIF_ID, buildNotification(
+                if (paused) "متوقف مؤقتًا والتطبيق مفتوح" else "بيسمع… قول «يا نجم»"))
+        } catch (e: Exception) {
+            // Android 14+ refuses a microphone foreground service without the
+            // RECORD_AUDIO permission; report instead of crashing.
+            status("مش قادر يبدأ الاستماع في الخلفية", e.message ?: "")
+            stopSelf()
+            return
+        }
         tts = TextToSpeech(this, this)
-        if (!paused) startListening()
+        if (paused) status("متوقف مؤقتًا والتطبيق مفتوح") else startListening()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // A repeated start (or a sticky restart) must actually resume
+        // listening, not just keep the foreground notification alive.
+        if (!paused && !listening) startListening()
+        return START_STICKY
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -73,7 +110,10 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         handler.removeCallbacksAndMessages(null)
         recognizer?.destroy(); recognizer = null
         tts?.shutdown(); tts = null
-        instance = null
+        if (instance === this) {
+            instance = null
+            try { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) } catch (_: Exception) {}
+        }
         getSharedPreferences("negm", Context.MODE_PRIVATE).edit().putBoolean("wake_running", false).apply()
         super.onDestroy()
     }
@@ -94,8 +134,41 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
 
     private fun startListening() {
         if (paused) return
+        val now = System.currentTimeMillis()
+        if (now < languageRetryAt) {
+            // Every language was rejected: stay quiet (no beep loop) until
+            // the 60-second retry time, even across pause/resume.
+            listening = true
+            status("محرك الصوت رفض كل اللغات المتاحة — هيعيد المحاولة بعد دقيقة")
+            scheduleRestart(languageRetryAt - now)
+            return
+        }
+        if (languageRetryAt != 0L) {
+            // The quiet minute is over; the user may have fixed the voice
+            // settings meanwhile, so start the fallback order from scratch.
+            languageRetryAt = 0L
+            rejectedLanguages.clear()
+            languageIndex = 0
+        }
+        while (languageIndex < languageOptions.size &&
+            languageOptions[languageIndex] in rejectedLanguages) languageIndex++
+        if (languageIndex >= languageOptions.size) {
+            listening = true
+            languageRetryAt = now + 60_000L
+            status("محرك الصوت رفض كل اللغات المتاحة — هيعيد المحاولة بعد دقيقة")
+            scheduleRestart(60_000L)
+            return
+        }
+        listening = true
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED) {
+            status("صلاحية المايك مش متاحة — فعّلها من إعدادات التطبيق")
+            scheduleRestart(60_000L)
+            return
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            status("خدمة التعرف على الصوت مش متاحة على الجهاز")
+            status("خدمة التعرف على الصوت مش متاحة على الجهاز — هيعيد المحاولة بعد دقيقة")
+            scheduleRestart(60_000L)
             return
         }
         if (recognizer == null) {
@@ -103,9 +176,11 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
                 setRecognitionListener(this@WakeWordService)
             }
         }
+        val language = languageOptions[languageIndex]
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+            if (language.isNotBlank()) putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
@@ -113,14 +188,21 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         }
-        listening = true
         try { recognizer?.startListening(intent) }
         catch (e: Exception) { status("خطأ بدء الاستماع", e.message ?: ""); scheduleRestart(2000) }
     }
 
     private fun scheduleRestart(delayMs: Long) {
         if (!listening || paused) return
-        handler.postDelayed({ if (listening && !paused) startListening() }, delayMs)
+        // One pending restart at most, so onResults + onError (or repeated
+        // errors) can never stack up overlapping startListening() calls.
+        restartRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            restartRunnable = null
+            if (listening && !paused) startListening()
+        }
+        restartRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
     }
 
     private fun checkWakeWord(texts: List<String>?) {
@@ -148,26 +230,73 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         handler.postDelayed({ if (listening && !paused) updateNotification("بيسمع… قول «يا نجم»") }, 5000)
     }
 
-    override fun onPartialResults(partialResults: Bundle?) =
+    override fun onPartialResults(partialResults: Bundle?) {
+        // Late callbacks after pausing (app in front) must not trigger the
+        // wake reply or overwrite the paused status.
+        if (paused) return
         checkWakeWord(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+    }
 
     override fun onResults(results: Bundle?) {
+        if (paused) return
         checkWakeWord(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
         scheduleRestart(1200)
     }
 
     override fun onError(error: Int) {
+        if (paused) return
         errorStreak++
         val name = when (error) {
             1 -> "شبكة"; 2 -> "شبكة"; 3 -> "صوت"; 4 -> "سيرفر"; 5 -> "عميل"
-            6 -> "مفيش كلام"; 7 -> "مش فاهم"; 8 -> "مشغول"; 9 -> "صلاحية"; else -> "خطأ $error"
+            6 -> "مفيش كلام"; 7 -> "مش فاهم"; 8 -> "المحرك مشغول"; 9 -> "صلاحية المايك مرفوضة"
+            10 -> "طلبات كتير على محرك الصوت"; 11 -> "محرك الصوت فصل"
+            12 -> "اللغة غير مدعومة"; 13 -> "اللغة مش متاحة حاليًا"
+            else -> "خطأ $error"
+        }
+        if (error == 12 || error == 13) {
+            // Never retry the rejected language in this round: advance to
+            // the next fallback, or go quiet for 60 seconds when none is
+            // left instead of beeping every few seconds forever.
+            val rejected = languageOptions.getOrNull(languageIndex).orEmpty()
+            rejectedLanguages += rejected
+            languageIndex++
+            while (languageIndex < languageOptions.size &&
+                languageOptions[languageIndex] in rejectedLanguages) languageIndex++
+            recognizer?.destroy(); recognizer = null
+            if (languageIndex >= languageOptions.size) {
+                languageRetryAt = System.currentTimeMillis() + 60_000L
+                errorStreak = 0
+                status("محرك الصوت رفض كل اللغات المتاحة (خطأ $error: $name) — هيعيد المحاولة بعد دقيقة")
+                scheduleRestart(60_000L)
+            } else {
+                status("اللغة ${languageLabel(rejected)} اترفضت (خطأ $error: $name) — بيجرّب ${languageLabel(languageOptions[languageIndex])}")
+                scheduleRestart(1500)
+            }
+            return
         }
         status("بيعيد الاستماع ($name)")
         if (error == 8 || error == 5 || error == 9) { recognizer?.destroy(); recognizer = null }
-        scheduleRestart(minOf(6000L, 1200L * errorStreak))
+        val delay = when (error) {
+            // Silence / no-match are the normal wake-word loop: restart fast.
+            6, 7 -> 1200L
+            // Retrying a denied mic permission every few seconds only beeps.
+            9 -> 60_000L
+            // Too many requests: back off properly instead of hammering.
+            10 -> 30_000L
+            11 -> minOf(30_000L, 5000L * errorStreak)
+            else -> minOf(30_000L, 1200L * errorStreak)
+        }
+        scheduleRestart(delay)
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { errorStreak = 0; status("بيسمع… قول يا نجم") }
+    override fun onReadyForSpeech(params: Bundle?) {
+        if (paused) return
+        // This language works: keep it for the next rounds instead of
+        // re-testing the rejected ones (and beeping) every restart.
+        errorStreak = 0
+        languageRetryAt = 0L
+        status("بيسمع… قول يا نجم")
+    }
     override fun onBeginningOfSpeech() { status("بيسمع كلامك…") }
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
@@ -176,7 +305,10 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("ar", "EG")
+            // ar-EG voice data may be missing; fall back to generic Arabic
+            // instead of silently keeping a non-Arabic voice.
+            val result = tts?.setLanguage(Locale("ar", "EG")) ?: TextToSpeech.LANG_NOT_SUPPORTED
+            if (result < 0) tts?.setLanguage(Locale("ar"))
             ttsReady = true
             if (wakeReplyPending) {
                 wakeReplyPending = false
@@ -214,7 +346,10 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         @Volatile var paused = false
         @Volatile private var instance: WakeWordService? = null
 
-        @JvmName("setPausedState") fun setPaused(p: Boolean) {
+        // @JvmName avoids the JVM clash with the setter generated for the
+        // `paused` property above (setPaused(Boolean) would be generated twice).
+        @JvmName("setPausedState")
+        fun setPaused(p: Boolean) {
             paused = p
             val s = instance ?: return
             if (p) s.pauseListening() else s.resumeListening()

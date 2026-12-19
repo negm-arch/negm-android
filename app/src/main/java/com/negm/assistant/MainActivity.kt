@@ -12,7 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
@@ -47,6 +47,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private var statusView: TextView? = null
     private var micLabel: TextView? = null
     private var navActive = 0
+    // True while the system voice-input screen is open: onPause must not
+    // resume the background service then, or the two fight over the mic.
+    private var suppressResumeOnce = false
 
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -89,14 +92,27 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onPause() {
         super.onPause()
-        WakeWordService.setPaused(false)
+        if (suppressResumeOnce) {
+            suppressResumeOnce = false
+            return
+        }
+        // Only resume if the user actually turned background listening on
+        // (and did not stop it): leaving the app must not revive a stopped
+        // service.
+        val running = getSharedPreferences("negm", MODE_PRIVATE)
+            .getBoolean("wake_running", false)
+        if (running) WakeWordService.setPaused(false)
     }
 
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) tts?.language = Locale("ar", "EG")
+        if (status == TextToSpeech.SUCCESS) {
+            val result = tts?.setLanguage(Locale("ar", "EG")) ?: TextToSpeech.LANG_NOT_SUPPORTED
+            if (result < 0) tts?.setLanguage(Locale("ar"))
+        }
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(ticker)
         tts?.shutdown()
         recognizer?.destroy()
         super.onDestroy()
@@ -253,6 +269,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         p.addView(spacer(10))
         p.addView(goldBtn("إيقاف الاستماع", false).apply {
             setOnClickListener {
+                getSharedPreferences("negm", MODE_PRIVATE).edit()
+                    .putBoolean("wake_running", false).apply()
+                WakeWordService.setPaused(true)
                 stopService(Intent(this@MainActivity, WakeWordService::class.java))
                 Toast.makeText(this@MainActivity, "تم إيقاف الاستماع", Toast.LENGTH_SHORT).show()
             }
@@ -299,8 +318,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         val google = if (hasPackage("com.google.android.googlequicksearchbox")) "موجود ✓" else "مش موجود ✗"
         val ttsOk = if (tts != null) "متاح ✓" else "مش متاح ✗"
         val engines = try {
+            // Recognition engines are services (RecognitionService), not
+            // activities: querying ACTION_RECOGNIZE_SPEECH as a service
+            // always came back empty.
             packageManager.queryIntentServices(
-                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0
+                Intent(RecognitionService.SERVICE_INTERFACE), 0
             ).joinToString(", ") { it.serviceInfo.packageName }.ifEmpty { "مفيش" }
         } catch (e: Exception) { "مش عارف" }
         val msg = "إذن المايك: " + mic +
@@ -503,8 +525,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
             callStatus?.text = "اتكلم دلوقتي…"
             micLabel?.text = "بسمعك…"
+            suppressResumeOnce = true
             startActivityForResult(i, 11)
         } catch (e: Exception) {
+            suppressResumeOnce = false
             callStatus?.text = "مفيش محرك صوت على الموبايل. نزّل تطبيق Google من المتجر."
             micLabel?.text = "اضغط للتحدث"
         }
@@ -621,19 +645,31 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        val granted = results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }
+        // Denying notifications must not block listening: only the mic
+        // permission is essential.
+        val micGranted = perms.indices.any {
+            perms[it] == Manifest.permission.RECORD_AUDIO &&
+                it < results.size && results[it] == PackageManager.PERMISSION_GRANTED
+        }
         when {
-            code == 7 && granted -> startWakeService()
-            code == 9 && granted -> startListening()
-            !granted -> Toast.makeText(this, "لازم صلاحية المايك عشان يسمعك", Toast.LENGTH_LONG).show()
+            code == 7 && micGranted -> startWakeService()
+            code == 9 && micGranted -> startListening()
+            !micGranted -> Toast.makeText(this, "لازم صلاحية المايك عشان يسمعك", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun startWakeService() {
-        WakeWordService.setPaused(false)
+        // Stay paused while the app is in front (the in-app mic owns the
+        // microphone); onPause resumes background listening on leaving.
+        WakeWordService.setPaused(true)
         getSharedPreferences("negm", MODE_PRIVATE).edit().putBoolean("wake_running", true).apply()
         val intent = Intent(this, WakeWordService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-        Toast.makeText(this, "NEGM بيسمع… قول يا نجم", Toast.LENGTH_SHORT).show()
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+            Toast.makeText(this, "اتفعّل الاستماع — هيشتغل أول ما تخرج من التطبيق", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            getSharedPreferences("negm", MODE_PRIVATE).edit().putBoolean("wake_running", false).apply()
+            Toast.makeText(this, "مش قادر يبدأ الاستماع في الخلفية", Toast.LENGTH_LONG).show()
+        }
     }
 }
