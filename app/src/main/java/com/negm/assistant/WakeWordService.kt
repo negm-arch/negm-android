@@ -35,6 +35,8 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var listening = false
+    private var running = false
+    private var restartPending = false
     private var lastTriggerAt = 0L
     private val handler = Handler(Looper.getMainLooper())
     private var ttsReady=false; private var pendingSpeak=false; private var errorStreak=0
@@ -49,6 +51,7 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        running = true
         startForeground(NOTIF_ID, buildNotification("بيسمع… قول «يا نجم»")); status("بيسمع… قول يا نجم")
         tts = TextToSpeech(this, this)
         startListening()
@@ -58,7 +61,7 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        listening = false
+        running = false; listening = false; handler.removeCallbacksAndMessages(null)
         recognizer?.destroy(); recognizer = null
         tts?.shutdown(); tts = null
         super.onDestroy()
@@ -85,14 +88,19 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
             putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("ar-EG","ar"))
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         }
+        if (listening) return
         listening = true
-        try { recognizer?.cancel(); recognizer?.startListening(intent) }
+        try { recognizer?.startListening(intent)
+            handler.postDelayed({ if (running && listening) { recognizer?.destroy(); recognizer=null; scheduleRestart(800) } }, 20000)
+        }
         catch (e: Exception) { status("خطأ بدء الاستماع", e.message ?: ""); scheduleRestart(1500) }
     }
 
     private fun scheduleRestart(delayMs: Long) {
-        if (!listening) return
-        handler.postDelayed({ if (listening) startListening() }, delayMs)
+        listening = false
+        if (!running || restartPending) return
+        restartPending = true
+        handler.postDelayed({ restartPending = false; if (running) startListening() }, delayMs)
     }
 
     private fun checkWakeWord(texts: List<String>?) {
@@ -125,14 +133,14 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         checkWakeWord(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
     override fun onResults(results: Bundle?) {
         checkWakeWord(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-        scheduleRestart(350)
+        scheduleRestart(700)
     }
     override fun onError(error: Int) {
         errorStreak++
         val name = when(error){1->"شبكة";2->"شبكة";3->"صوت";4->"سيرفر";5->"عميل";6->"مفيش كلام";7->"مش فاهم";8->"مشغول";9->"صلاحية"; else->"خطأ $error"}
         status("بيعيد الاستماع ($name)")
-        if (error==8 || error==5) { recognizer?.destroy(); recognizer=null }
-        scheduleRestart(minOf(4000L, 600L*errorStreak))
+        if (error==8 || error==5 || error==3) { recognizer?.destroy(); recognizer=null }
+        scheduleRestart(minOf(6000L, 900L*errorStreak))
     }
     override fun onReadyForSpeech(params: Bundle?) { errorStreak=0; status("بيسمع… قول يا نجم") }
     override fun onBeginningOfSpeech() { status("بيسمع كلامك…") }
