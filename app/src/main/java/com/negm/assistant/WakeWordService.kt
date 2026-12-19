@@ -54,6 +54,7 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
     private var candidateIndex = 0
     private var generation = 0          // invalidates stale watchdog timers
     private var provenCandidate = false // current combo reached onReadyForSpeech
+    private var unprovenErrors = 0      // errors before onReady on this combo
 
     private val candidate: SpeechSupport.Candidate?
         get() = candidates.getOrNull(candidateIndex)
@@ -95,34 +96,44 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
      * Any failure/timeout just falls through to candidate iteration.
      */
     private fun probeSupportThenStart() {
-        val google = candidates.firstOrNull { it.component?.packageName?.startsWith("com.google.") == true }
-        if (Build.VERSION.SDK_INT < 33 || google == null) {
-            startListening(); return
-        }
+        // Probe the DEFAULT engine (the one the user selected, e.g. Google
+        // online) — probing the explicit Google component only reports the
+        // on-device service, which is what rejected Arabic before.
+        if (Build.VERSION.SDK_INT < 33) { startListening(); return }
         var finished = false
+        var probe: SpeechRecognizer? = null
         fun finish() {
             if (finished) return
             finished = true
-            if (running) handler.postDelayed({ if (running) startListening() }, 600)
+            try { probe?.destroy() } catch (e: Exception) { }
+            probe = null
+            // Give the probe time to fully release the mic/engine, otherwise
+            // the real session dies with ERROR_CLIENT/BUSY and never proves.
+            if (running) handler.postDelayed({ if (running) startListening() }, 1200)
         }
-        handler.postDelayed({ finish() }, 4000)
+        handler.postDelayed({ finish() }, 3500)
         try {
-            val probe = SpeechSupport.createRecognizer(this, google)
-            val intent = SpeechSupport.recognizerIntent(this, google.copy(language = "ar-EG"))
+            val defaultCandidate = SpeechSupport.Candidate(
+                SpeechSupport.Kind.DEFAULT, null, "ar-EG", false)
+            probe = SpeechSupport.createRecognizer(this, defaultCandidate)
+            val intent = SpeechSupport.recognizerIntent(this, defaultCandidate)
             val mainExecutor = Executor { r -> handler.post(r) }
-            probe.checkRecognitionSupport(intent, mainExecutor, object : RecognitionSupportCallback {
+            probe?.checkRecognitionSupport(intent, mainExecutor, object : RecognitionSupportCallback {
                 override fun onSupportResult(support: RecognitionSupport) {
                     val installed = support.installedOnDeviceLanguages
                     val online = support.onlineLanguages
                     val downloadable = support.supportedOnDeviceLanguages
                     Log.i(TAG, "support installed=$installed online=$online downloadable=$downloadable")
+                    status("محرك الصوت: عربي أونلاين=${online.any { it.startsWith("ar") }} " +
+                        "أوفلاين=${installed.any { it.startsWith("ar") }}")
                     val installedAr = listOf("ar-EG", "ar").firstOrNull { it in installed }
                     val onlineAr = listOf("ar-EG", "ar").firstOrNull { it in online }
                     val best = when {
-                        installedAr != null ->
-                            SpeechSupport.Candidate(google.component, installedAr, true)
-                        onlineAr != null ->
-                            SpeechSupport.Candidate(google.component, onlineAr, false)
+                        onlineAr != null -> SpeechSupport.Candidate(
+                            SpeechSupport.Kind.DEFAULT, null, onlineAr, false)
+                        installedAr != null && SpeechSupport.onDeviceAvailable(this@WakeWordService) ->
+                            SpeechSupport.Candidate(
+                                SpeechSupport.Kind.ON_DEVICE, null, installedAr, true)
                         else -> null
                     }
                     if (best != null) {
@@ -131,19 +142,15 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
                     } else if (Build.VERSION.SDK_INT >= 34 &&
                         downloadable.any { it.startsWith("ar") }
                     ) {
-                        // Arabic model exists but is not downloaded yet.
-                        try { probe.triggerModelDownload(intent) } catch (e: Exception) {
+                        try { probe?.triggerModelDownload(intent) } catch (e: Exception) {
                             Log.w(TAG, "triggerModelDownload failed", e)
                         }
                         status("بينزّل موديل العربي… فعّل النت واستنى شوية")
                     }
-                    probe.destroy()
                     finish()
                 }
-
                 override fun onError(error: Int) {
                     Log.w(TAG, "checkRecognitionSupport error=$error")
-                    probe.destroy()
                     finish()
                 }
             })
@@ -169,16 +176,18 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         }
         listening = true
         provenCandidate = false
+        status("بيجرّب: ${current.label}")
         val gen = ++generation
         try {
             recognizer?.startListening(SpeechSupport.recognizerIntent(this, current))
             // Watchdog: only for THIS session, not later restarts.
             handler.postDelayed({
                 if (running && listening && gen == generation) {
-                    Log.w(TAG, "watchdog: no callback in 25s, recreating recognizer")
+                    Log.w(TAG, "watchdog: no callback in 25s proven=$provenCandidate")
                     listening = false
                     recognizer?.destroy(); recognizer = null
-                    scheduleRestart(1500)
+                    if (provenCandidate) scheduleRestart(1500)
+                    else advanceCandidate("watchdog unproven")
                 }
             }, 25_000)
         } catch (e: Exception) {
@@ -204,12 +213,14 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         recognizer?.destroy(); recognizer = null
         candidateIndex++
         errorStreak = 0
+        unprovenErrors = 0
+        SpeechSupport.clearWorking(this)
         val next = candidate
         if (next == null) {
             onAllCandidatesRejected()
         } else {
             Log.i(TAG, "advancing candidate ($reason) -> ${next.label}")
-            status("بيجرّب محرك تاني (${next.language})…")
+            status("بيجرّب محرك تاني: ${next.label}")
             scheduleRestart(2000)
         }
     }
@@ -300,14 +311,19 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
             }
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
             SpeechRecognizer.ERROR_NO_MATCH -> {
-                // Normal silence: restart gently, do not count as failure.
-                scheduleRestart(1500)
+                if (provenCandidate) {
+                    // Normal silence: restart gently, do not count as failure.
+                    scheduleRestart(1500)
+                } else if (++unprovenErrors >= 3) {
+                    advanceCandidate(name)
+                } else scheduleRestart(1500)
             }
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
             SpeechRecognizer.ERROR_CLIENT,
             SpeechRecognizer.ERROR_AUDIO -> {
                 recognizer?.destroy(); recognizer = null
-                scheduleRestart(3000)
+                if (!provenCandidate && ++unprovenErrors >= 3) advanceCandidate(name)
+                else scheduleRestart(3000)
             }
             SpeechRecognizer.ERROR_TOO_MANY_REQUESTS,
             SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
@@ -329,6 +345,7 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
 
     override fun onReadyForSpeech(params: Bundle?) {
         errorStreak = 0
+        unprovenErrors = 0
         provenCandidate = true
         candidate?.let { SpeechSupport.saveWorking(this, it) }
         status("بيسمع… قول يا نجم")

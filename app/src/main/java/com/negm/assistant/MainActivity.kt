@@ -306,6 +306,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             callStatus?.text = "التعرف على الصوت مش متاح. فعّل Google Voice Typing من إعدادات الإدخال الصوتي."; return
         }
+        // Wake service holds the mic; stop it so the call can listen.
+        stopService(Intent(this, WakeWordService::class.java))
         if (callCandidates.isEmpty()) {
             callCandidates = SpeechSupport.candidates(this); callCandidateIndex = 0
         }
@@ -337,6 +339,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                     error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
                     callCandidateIndex++
+                    SpeechSupport.clearWorking(this@MainActivity)
                     callStatus?.text = "بيجرّب محرك صوت تاني…"
                     uiHandler.postDelayed({ listenWithCandidate() }, 800)
                 } else {
@@ -358,7 +361,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
-        callStatus?.text = "بيجهّز المايك…"
+        callStatus?.text = "بيجرّب: ${candidate.label}"
         try {
             recognizer?.startListening(SpeechSupport.recognizerIntent(this, candidate))
         } catch (e: Exception) {
