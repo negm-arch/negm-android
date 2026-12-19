@@ -214,7 +214,7 @@ class WakeWordService : Service(), RecognitionListener, TextToSpeech.OnInitListe
         @Volatile var paused = false
         @Volatile private var instance: WakeWordService? = null
 
-        fun setPaused(p: Boolean) {
+        @JvmName("setPausedState") fun setPaused(p: Boolean) {
             paused = p
             val s = instance ?: return
             if (p) s.pauseListening() else s.resumeListening()
